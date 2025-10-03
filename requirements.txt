@@ -1,0 +1,21 @@
+# SARFPIS - Required Python Packages
+
+# HTTP requests for downloading PDFs from SARB website
+requests>=2.31.0
+
+# HTML parsing to find download links
+beautifulsoup4>=4.12.0
+
+# PDF text and table extraction
+pdfplumber>=0.10.0
+
+# Data manipulation and Excel output
+pandas>=2.0.0
+
+# Excel file writing (required by pandas for .xlsx output)
+openpyxl>=3.1.0
+
+# Additional dependencies pulled in by above packages:
+# - Pillow (image processing for pdfplumber)
+# - numpy (numerical operations for pandas)
+# - python-dateutil (date handling for pandas)
