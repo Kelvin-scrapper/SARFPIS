@@ -184,34 +184,47 @@ def identify_column_headers(table):
     """
     Extract and identify column headers from PDF table.
     Returns a list of normalized header names mapped to standard column identifiers.
+
+    Forward-fills merged cells across all header rows so that context from a
+    parent cell (e.g. "Income") propagates to every child column under it,
+    enabling reliable classification of generic labels like "Other".
     """
     if not table or len(table) < 3:
         return []
 
     # Headers are typically in rows 0-2 (may be merged cells)
-    # Combine all header row text to build complete column names
     header_row_1 = table[0]  # Main categories (Income, Contributions, Expenditure, etc.)
     header_row_2 = table[1]  # Sub-categories (Investment income, Benefits paid, etc.)
     header_row_3 = table[2]  # Specific fields (Interest, Dividends, Members, etc.)
 
+    def forward_fill(row):
+        """Carry non-None values forward into None cells (merged cell behaviour)."""
+        filled = list(row)
+        last = None
+        for idx, cell in enumerate(filled):
+            if cell and cell.strip():
+                last = cell
+            elif last:
+                filled[idx] = last
+        return filled
+
+    row1_filled = forward_fill(header_row_1)
+    row2_filled = forward_fill(header_row_2)
+
     headers = []
     for i in range(len(header_row_3)):
-        # Build full header name from all rows
         parts = []
-        if header_row_1[i]:
-            parts.append(header_row_1[i].strip())
-        if header_row_2[i]:
-            parts.append(header_row_2[i].strip())
+        if row1_filled[i]:
+            parts.append(row1_filled[i].strip())
+        if row2_filled[i]:
+            parts.append(row2_filled[i].strip())
         if header_row_3[i]:
             parts.append(header_row_3[i].strip())
 
-        # Combine and normalize
         full_header = ' '.join(parts).lower()
-
-        # Remove codes like (2886K), newlines, extra spaces
         full_header = re.sub(r'\(\d+[KMB]\)', '', full_header)
         full_header = re.sub(r'\s+', ' ', full_header.replace('\n', ' '))
-        full_header = re.sub(r'[¹²³⁴⁵⁶⁷]', '', full_header)  # Remove superscripts
+        full_header = re.sub(r'[¹²³⁴⁵⁶⁷]', '', full_header)
 
         headers.append(full_header.strip())
 
@@ -416,6 +429,9 @@ def extract_table_data(pdf_path, page_num, fund_type='official'):
                     net_capital_data.append(None)
         column_values.append(net_capital_data)
 
+        # Register Net Capital in column_mapping (appended as the last column)
+        table_metadata['column_mapping']['NET_CAPITAL'] = len(column_values) - 1
+
         return periods, column_values, table_metadata
 
 
@@ -423,7 +439,43 @@ def create_output_dataframe(official_data, private_data):
     """
     Create final DataFrame with hardcoded headers and extracted data.
     Combines official and private retirement fund data.
+    Uses context-based column mapping derived from PDF header detection.
     """
+    # SAFPIS output column order for Official retirement funds (12 columns).
+    # Each entry is the column type identifier returned by match_header_to_column_type().
+    # The code uses the detected column_mapping to resolve which PDF column supplies each value,
+    # so this is independent of the physical column order in any given PDF.
+    OFFICIAL_SAFPIS_COLUMN_ORDER = [
+        'INVESTMENT_INTEREST',           # Investment income - Interest
+        'INVESTMENT_DIVIDENDS',          # Investment income - Dividends
+        'CONTRIBUTIONS_MEMBERS',         # Contributions - Members
+        'CONTRIBUTIONS_EMPLOYERS',       # Contributions - Employers
+        'INCOME_OTHER',                  # Income: Other  (col F)
+        'BENEFITS_ANNUITIES',            # Benefits paid - Annuities and monthly pensions
+        'BENEFITS_LUMPSUM',              # Benefits paid - Lump sum
+        'BENEFITS_PENSION_WITHDRAWALS',  # Benefits paid - Pension withdrawals and other
+        'OPERATING_ADMIN',               # Operating and administration expenditure
+        'EXPENDITURE_OTHER',             # Expenditure: Other
+        'NET_INCOME',                    # Net income
+        'NET_CAPITAL',                   # Net capital profit or loss
+    ]
+
+    # SAFPIS output column order for Private retirement funds (12 columns).
+    PRIVATE_SAFPIS_COLUMN_ORDER = [
+        'INVESTMENT_INSURANCE',          # Investment income - Insurance policies
+        'INVESTMENT_OTHER',              # Investment income - Other
+        'CONTRIBUTIONS_MEMBERS',         # Contributions - Members
+        'CONTRIBUTIONS_EMPLOYERS',       # Contributions - Employers
+        'INCOME_OTHER',                  # Income: Other
+        'BENEFITS_ANNUITIES',            # Benefits paid - Annuities and monthly pensions
+        'BENEFITS_LUMPSUM',              # Benefits paid - Lump sum
+        'BENEFITS_PENSION_WITHDRAWALS',  # Benefits paid - Pension withdrawals and other
+        'OPERATING_ADMIN',               # Operating and administration expenditure
+        'EXPENDITURE_OTHER',             # Expenditure: Other
+        'NET_INCOME',                    # Net income
+        'NET_CAPITAL',                   # Net capital profit or loss
+    ]
+
     # Create DataFrame with headers
     df = pd.DataFrame(columns=HEADER_ROW_1)
 
@@ -434,83 +486,71 @@ def create_output_dataframe(official_data, private_data):
         print("\n[WARNING] Missing data - returning template only")
         return df
 
-    # Extract data
-    official_periods, official_cols = official_data
-    private_periods, private_cols = private_data
+    # Extract data and metadata
+    official_periods, official_cols, official_metadata = official_data
+    private_periods, private_cols, private_metadata = private_data
+
+    official_col_map = official_metadata.get('column_mapping', {})
+    private_col_map = private_metadata.get('column_mapping', {})
 
     print(f"\n[INFO] Official data: {len(official_periods)} periods, {len(official_cols)} columns")
     print(f"  Period range: {official_periods[0]} to {official_periods[-1]}")
+    print(f"  Detected column types: {list(official_col_map.keys())}")
     print(f"[INFO] Private data: {len(private_periods)} periods, {len(private_cols)} columns")
     print(f"  Period range: {private_periods[0]} to {private_periods[-1]}")
+    print(f"  Detected column types: {list(private_col_map.keys())}")
 
     # Create complete period range covering both datasets
-    # Combine all unique periods from both tables and sort chronologically
     all_periods = sorted(set(official_periods + private_periods))
 
-    # Create dictionaries for quick lookup of period index in each dataset
+    # Quick lookup: period -> index in each dataset
     official_data_dict = {period: idx for idx, period in enumerate(official_periods)}
     private_data_dict = {period: idx for idx, period in enumerate(private_periods)}
 
     print(f"\n[INFO] Creating output with {len(all_periods)} rows")
     print(f"  Combined period range: {all_periods[0]} to {all_periods[-1]}")
-    print(f"  Note: Periods without data in either table will have empty values")
 
-    # Build data rows
-    # IMPORTANT: PDF extraction gives us 13 Official columns total
-    # - Columns 0-11 from the main table
-    # - Column 12 (Net Capital) extracted separately from text (right side of dividing line)
-    # Reference file has 12 columns, so we SKIP PDF column index 5 (Income - Other³)
-    #
-    # Official PDF columns (13):
-    # 0: Interest, 1: Dividends, 2: InvIncome-Other², 3: Members, 4: Employers,
-    # 5: Income-Other³ (SKIP THIS), 6: Annuities, 7: Lump sum, 8: Pension, 9: Operating,
-    # 10: Expenditure-Other⁵, 11: Net income, 12: Net capital
-    #
-    # Official SAFPIS columns (12):
-    # Interest, Dividends, Members, Employers, InvIncome-Other, Annuities, Lump sum,
-    # Pension, Operating, Expenditure-Other, Net income, Net capital
+    # Warn about any SAFPIS column types not detected in the PDF headers
+    for col_type in OFFICIAL_SAFPIS_COLUMN_ORDER:
+        if col_type not in official_col_map:
+            print(f"  [WARN] Official: column type '{col_type}' not detected in PDF headers — will be empty")
+    for col_type in PRIVATE_SAFPIS_COLUMN_ORDER:
+        if col_type not in private_col_map:
+            print(f"  [WARN] Private: column type '{col_type}' not detected in PDF headers — will be empty")
 
-    official_pdf_to_safpis_mapping = [0, 1, 3, 4, 2, 6, 7, 8, 9, 10, 11, 12]  # Skip column 5
+    def get_value(cols, col_map, col_type, period_idx):
+        """Resolve a single value using the detected column mapping."""
+        pdf_col_idx = col_map.get(col_type)
+        if pdf_col_idx is None:
+            return None
+        if pdf_col_idx < len(cols) and period_idx < len(cols[pdf_col_idx]):
+            return cols[pdf_col_idx][period_idx]
+        return None
 
     for period in all_periods:
         row_data = [period]  # First column is the period
 
-        # Add Official retirement funds values (12 columns, mapping from 13 PDF columns)
-        num_official_cols = len(official_cols)
+        # Official retirement funds — context-based column resolution
         if period in official_data_dict:
             i = official_data_dict[period]
-            for pdf_col_idx in official_pdf_to_safpis_mapping:
-                if pdf_col_idx < num_official_cols and i < len(official_cols[pdf_col_idx]):
-                    row_data.append(official_cols[pdf_col_idx][i])
-                else:
-                    row_data.append(None)
+            for col_type in OFFICIAL_SAFPIS_COLUMN_ORDER:
+                row_data.append(get_value(official_cols, official_col_map, col_type, i))
         else:
-            # Period not in official data - add empty columns
-            for _ in range(12):
-                row_data.append(None)
+            row_data.extend([None] * len(OFFICIAL_SAFPIS_COLUMN_ORDER))
 
-        # Add Private retirement funds values (12 columns, direct mapping)
-        num_private_cols = len(private_cols)
+        # Private retirement funds — context-based column resolution
         if period in private_data_dict:
             i = private_data_dict[period]
-            for col_idx in range(12):
-                if col_idx < num_private_cols and i < len(private_cols[col_idx]):
-                    row_data.append(private_cols[col_idx][i])
-                else:
-                    row_data.append(None)
+            for col_type in PRIVATE_SAFPIS_COLUMN_ORDER:
+                row_data.append(get_value(private_cols, private_col_map, col_type, i))
         else:
-            # Period not in private data - add empty columns
-            for _ in range(12):
-                row_data.append(None)
+            row_data.extend([None] * len(PRIVATE_SAFPIS_COLUMN_ORDER))
 
-        # Ensure row_data matches the number of columns in HEADER_ROW_1
+        # Pad or trim to match header width
         while len(row_data) < len(HEADER_ROW_1):
             row_data.append(None)
-
-        # Trim if too long
         row_data = row_data[:len(HEADER_ROW_1)]
 
-        # Add row to dataframe
         df.loc[len(df)] = row_data
 
     return df
@@ -591,9 +631,9 @@ def main():
     official_periods, official_cols, official_metadata = extract_table_data(pdf_path, official_page, 'official')
     private_periods, private_cols, private_metadata = extract_table_data(pdf_path, private_page, 'private')
 
-    # Package data for output creation
-    official_data = (official_periods, official_cols)
-    private_data = (private_periods, private_cols)
+    # Package data (including metadata) for output creation
+    official_data = (official_periods, official_cols, official_metadata)
+    private_data = (private_periods, private_cols, private_metadata)
 
     # Create output DataFrame
     print("\n" + "-"*80)
